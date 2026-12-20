@@ -1,0 +1,243 @@
+CREATE OR REPLACE TEMP VIEW joined_data AS
+
+WITH user_profiles AS (
+
+    -- 1. CLEANING USER PROFILE DATA
+
+    SELECT
+        UserID,
+        Name,
+        Surname,
+        Gender,
+        Race,
+        Age,
+        Province,
+
+        -- Cleaning Gender
+        CASE
+            WHEN Gender IS NULL
+              OR TRIM(Gender) = ''
+              OR LOWER(TRIM(Gender)) IN ('null', 'none', 'unknown', 'n/a', 'other')
+            THEN 'Unknown'
+            ELSE TRIM(Gender)
+        END AS Gender_clean,
+
+        -- Cleaning Race
+        CASE
+            WHEN Race IS NULL
+              OR TRIM(Race) = ''
+              OR LOWER(TRIM(Race)) IN ('null', 'none', 'unknown', 'n/a', 'other')
+            THEN 'Unknown'
+            ELSE TRIM(Race)
+        END AS Race_clean,
+
+        -- Creating Age Categories
+        CASE
+            WHEN TRY_CAST(Age AS INT) IS NULL THEN 'Unknown'
+            WHEN TRY_CAST(Age AS INT) = 0 THEN 'Unknown'
+            WHEN TRY_CAST(Age AS INT) BETWEEN 1 AND 12 THEN 'Pre-teen'
+            WHEN TRY_CAST(Age AS INT) BETWEEN 13 AND 17 THEN 'Youth'
+            WHEN TRY_CAST(Age AS INT) BETWEEN 18 AND 35 THEN 'Young Adult'
+            WHEN TRY_CAST(Age AS INT) BETWEEN 36 AND 50 THEN 'Adult'
+            WHEN TRY_CAST(Age AS INT) BETWEEN 51 AND 65 THEN 'Elder'
+            WHEN TRY_CAST(Age AS INT) BETWEEN 66 AND 110 THEN 'Senior'
+            ELSE 'Needs Review'
+        END AS Age_clean,
+
+        -- Cleaning Province
+        CASE
+            WHEN Province IS NULL
+              OR TRIM(Province) = ''
+              OR LOWER(TRIM(Province)) IN
+                 ('null', 'none', 'unknown', 'n/a', 'other')
+            THEN 'Unknown'
+            ELSE TRIM(Province)
+        END AS Province_clean
+
+    FROM brighttv.default.user_profiles
+),
+
+-- 2. PREPARING VIEWERSHIP DATA
+
+viewership_dataset AS (
+
+    SELECT
+        UserID AS Original_UserID,
+        userid0 AS Original_userid0,
+
+        COALESCE(UserID, userid0) AS Consolidated_UserID,
+
+        Channel2,
+        RecordDate2,
+        `Duration 2`,
+
+        -- Converting UTC to South African time
+        FROM_UTC_TIMESTAMP(
+            TRY_CAST(RecordDate2 AS TIMESTAMP),
+            'Africa/Johannesburg'
+        ) AS sa_time,
+
+        -- Converting viewing duration into minutes
+        ROUND(
+            TRY_CAST(ELEMENT_AT(SPLIT(TRIM(`Duration 2`), ':'), 1) AS DOUBLE) * 60
+            +
+            TRY_CAST(ELEMENT_AT(SPLIT(TRIM(`Duration 2`), ':'), 2) AS DOUBLE)
+            +
+            TRY_CAST(ELEMENT_AT(SPLIT(TRIM(`Duration 2`), ':'), 3) AS DOUBLE) / 60,
+            2
+        ) AS duration_minutes,
+
+        -- Converting viewing duration directly into hours
+        ROUND(
+            (
+                TRY_CAST(ELEMENT_AT(SPLIT(TRIM(`Duration 2`), ':'), 1) AS DOUBLE) * 3600
+                +
+                TRY_CAST(ELEMENT_AT(SPLIT(TRIM(`Duration 2`), ':'), 2) AS DOUBLE) * 60
+                +
+                TRY_CAST(ELEMENT_AT(SPLIT(TRIM(`Duration 2`), ':'), 3) AS DOUBLE)
+            ) / 3600.0,
+            4
+        ) AS duration_hours
+
+    FROM brighttv.default.viewership_dataset
+),
+
+-- 3. CREATING DATE AND TIME COLUMNS
+
+viewership_dates AS (
+
+    SELECT
+        *,
+
+        TO_DATE(sa_time) AS Actual_Date,
+
+        DAYOFWEEK(TO_DATE(sa_time)) AS Num_of_day_of_week,
+
+        DATE_FORMAT(sa_time, 'EEEE') AS Day_name,
+
+        DATE_FORMAT(sa_time, 'MMMM') AS Month_name,
+
+        DATE_FORMAT(sa_time, 'MM') AS Month_id,
+
+        DATE_FORMAT(sa_time, 'HH:mm:ss') AS Viewing_Time,
+
+        -- Weekday and Weekend classification
+
+CASE 
+   WHEN DAYNAME (TO_DATE (sa_time)) IN ('Sat', 'Sun') THEN 'Weekend'
+   ELSE 'Weekday'
+END AS Day_classification,
+
+        -- Extracting viewing hour
+        HOUR(sa_time) AS Hour_of_day,
+
+        -- Time of day classification
+        CASE
+            WHEN sa_time IS NULL THEN 'Unknown'
+            WHEN HOUR(sa_time) BETWEEN 0 AND 5
+                THEN 'Early Morning'
+            WHEN HOUR(sa_time) BETWEEN 6 AND 11
+                THEN 'Morning'
+            WHEN HOUR(sa_time) BETWEEN 12 AND 17
+                THEN 'Afternoon'
+            WHEN HOUR(sa_time) BETWEEN 18 AND 20
+                THEN 'Evening'
+            WHEN HOUR(sa_time) BETWEEN 21 AND 23
+                THEN 'Night'
+            ELSE 'Unknown'
+        END AS time_of_day_classification
+
+    FROM viewership_dataset
+),
+
+-- 4. CLASSIFYING VIEWING DURATION
+
+viewership_classified AS (
+
+    SELECT
+        *,
+
+        CASE
+            WHEN duration_minutes IS NULL THEN 'Unknown'
+            WHEN duration_minutes < 0 THEN 'Needs Review'
+            WHEN duration_minutes = 0 THEN 'No viewing'
+            WHEN duration_minutes < 30 THEN 'Short View'
+            WHEN duration_minutes < 60 THEN 'Medium View'
+            WHEN duration_minutes < 180 THEN 'Long View'
+            ELSE 'Extended View'
+        END AS viewing_category
+
+    FROM viewership_dates
+)
+
+-- 5. JOINING USER PROFILES AND VIEWERSHIP DATA
+
+SELECT
+
+    -- Profile information
+    p.UserID,
+    p.Name,
+    p.Surname,
+    COALESCE(p.Gender_clean, 'Unknown') AS Gender_clean,
+COALESCE(p.Race_clean, 'Unknown') AS Race_clean,
+COALESCE(p.Age_clean, 'Unknown') AS Age_clean,
+COALESCE(p.Province_clean, 'Unknown') AS Province_clean,
+
+    -- Original and consolidated IDs
+    v.Original_UserID,
+    v.Original_userid0,
+    v.Consolidated_UserID,
+
+    -- Viewing information
+    v.Channel2,
+    v.RecordDate2,
+    v.`Duration 2`,
+    v.sa_time,
+    v.Actual_Date,
+    v.Num_of_day_of_week,
+    v.Day_name,
+    v.Month_name,
+    v.Month_id,
+    v.Viewing_Time,
+    v.Day_classification,
+    v.Hour_of_day,
+    v.time_of_day_classification,
+    v.duration_minutes,
+    v.duration_hours,
+    v.viewing_category,
+
+    -- Checking join status
+    CASE
+        WHEN v.Original_UserID IS NOT NULL
+         AND v.Original_userid0 IS NOT NULL
+         AND v.Original_UserID <> v.Original_userid0
+            THEN 'ID Conflict - Review'
+
+        WHEN p.UserID IS NOT NULL
+         AND v.Consolidated_UserID IS NOT NULL
+            THEN 'Matched'
+
+        WHEN p.UserID IS NOT NULL
+            THEN 'Profile Only'
+
+        ELSE 'Viewership Only'
+    END AS Join_Status
+
+FROM user_profiles p
+
+FULL OUTER JOIN viewership_classified v
+
+    ON p.UserID = CASE
+        WHEN v.Original_UserID IS NOT NULL
+         AND v.Original_userid0 IS NOT NULL
+         AND v.Original_UserID <> v.Original_userid0
+            THEN NULL
+
+        ELSE COALESCE(
+            v.Original_UserID,
+            v.Original_userid0
+        )
+    END
+;
+
+SELECT * FROM joined_data;
